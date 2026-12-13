@@ -1,0 +1,296 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Conversor LAZ a PLY</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@300;400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:#0a2540;--ink:#fff;--sky:#8fd3ff;--pink:#ff5c8a;--line:rgba(143,211,255,.25);--panel:rgba(255,255,255,.05)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1100px;margin:0 auto;padding:40px 20px 60px}
+h1{font-weight:300;font-size:clamp(34px,6vw,52px);line-height:1.05;margin:0 0 8px}
+.lead{color:var(--sky);margin:0 0 28px;max-width:62ch}
+#drop{display:grid;place-items:center;text-align:center;min-height:240px;border:2px dashed var(--sky);border-radius:14px;padding:28px;cursor:pointer;background:var(--panel);transition:background .15s}
+#drop.over{background:rgba(143,211,255,.15)}
+#drop strong{font-size:22px;font-weight:600;display:block}
+#drop span{color:var(--sky)}
+#drop:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--pink);outline-offset:3px}
+fieldset{border:1px solid var(--line);border-radius:12px;margin:22px 0;padding:14px 18px;display:flex;flex-wrap:wrap;gap:10px 26px;align-items:center}
+legend{color:var(--sky);padding:0 6px}
+label{display:flex;gap:8px;align-items:center;min-height:44px;cursor:pointer}
+input[type=checkbox]{width:20px;height:20px;accent-color:var(--pink)}
+select{font:inherit;font-size:16px;background:var(--bg);color:var(--ink);border:1px solid var(--sky);border-radius:8px;padding:8px 10px;min-height:44px}
+button,a.btn{font:inherit;font-weight:600;background:var(--pink);color:#fff;border:0;border-radius:8px;padding:10px 18px;min-height:44px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+button:disabled{opacity:.45;cursor:default}
+#list{display:grid;gap:12px;margin-top:8px}
+.item{border:1px solid var(--line);border-radius:12px;padding:14px 18px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 16px;align-items:center;background:var(--panel)}
+.name{font-weight:600;overflow-wrap:anywhere}
+.meta{color:var(--sky);font-size:14px;grid-column:1}
+.bar{grid-column:1/-1;height:8px;background:rgba(255,255,255,.1);border-radius:4px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--sky);transition:width .1s}
+.err{color:var(--pink)}
+.foot{color:var(--sky);font-size:14px;margin-top:34px;max-width:70ch}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>Conversor LAZ → PLY</h1>
+<p class="lead">Convierte nubes de puntos LiDAR (.laz o .las) a PLY binario. Todo se procesa en tu navegador: los archivos no se suben a ningún servidor.</p>
+
+<div id="drop" tabindex="0" role="button" aria-label="Elegir archivos LAZ">
+  <div><strong>Arrastra aquí tus archivos .laz / .las</strong><span>o haz clic para elegirlos</span></div>
+</div>
+<input id="file" type="file" accept=".laz,.las" multiple hidden>
+
+<fieldset>
+  <legend>Opciones de salida</legend>
+  <label>Coordenadas
+    <select id="prec">
+      <option value="d">double (precisión completa)</option>
+      <option value="f">float (archivo más pequeño)</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="center"> Recentrar en el origen</label>
+  <label><input type="checkbox" id="rgb" checked> Color RGB (si existe)</label>
+  <label><input type="checkbox" id="inten"> Intensidad</label>
+  <label><input type="checkbox" id="cls"> Clasificación</label>
+  <label><input type="checkbox" id="auto" checked> Descargar al terminar</label>
+</fieldset>
+
+<div class="row"><button id="go" disabled>Convertir</button><span id="status" class="meta"></span></div>
+<div id="list"></div>
+
+<p class="foot">Con <em>float</em> conviene activar «Recentrar»: las coordenadas UTM grandes pierden precisión en 32 bits. El desplazamiento aplicado queda anotado como comentario en la cabecera del PLY. La descompresión LAZ usa la librería laz-perf (WebAssembly), que se descarga una vez desde cdn.jsdelivr.net; los archivos .las sin comprimir no la necesitan. El límite práctico es de unos 1–2 GB por archivo, según la memoria del navegador.</p>
+</main>
+
+<script>
+{
+const LZ = 'https://cdn.jsdelivr.net/npm/laz-perf@0.0.7/lib/web/';
+const $ = id => document.getElementById(id);
+const files = [];
+let lazP = null;
+
+function loadLaz() {
+  if (!lazP) lazP = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = LZ + 'laz-perf.js';
+    s.onload = () => createLazPerf({ locateFile: f => LZ + f }).then(res, rej);
+    s.onerror = () => { lazP = null; rej(new Error('No se pudo cargar laz-perf (¿sin conexión a internet?)')); };
+    document.head.appendChild(s);
+  });
+  return lazP;
+}
+
+function parseHeader(buf) {
+  const dv = new DataView(buf);
+  const sig = String.fromCharCode(...new Uint8Array(buf, 0, 4));
+  if (sig !== 'LASF') throw new Error('No es un archivo LAS/LAZ válido');
+  const f64 = o => dv.getFloat64(o, true);
+  const minor = dv.getUint8(25);
+  const raw = dv.getUint8(104);
+  let count = dv.getUint32(107, true);
+  if (minor >= 4 && buf.byteLength > 255) {
+    const c14 = Number(dv.getBigUint64(247, true));
+    if (c14 > 0) count = c14;
+  }
+  return {
+    version: dv.getUint8(24) + '.' + minor,
+    offset: dv.getUint32(96, true),
+    compressed: (raw & 0xC0) !== 0,
+    format: raw & 0x3F,
+    recLen: dv.getUint16(105, true),
+    count,
+    scale: [f64(131), f64(139), f64(147)],
+    off: [f64(155), f64(163), f64(171)],
+    max: [f64(179), f64(195), f64(211)],
+    min: [f64(187), f64(203), f64(219)]
+  };
+}
+
+// Byte offsets inside a point record, by point data format
+function layout(fmt) {
+  const ext = fmt >= 6;
+  const rgbAt = { 2: 20, 3: 28, 5: 28, 7: 30, 8: 30, 10: 30 }[fmt];
+  return { cls: ext ? 16 : 15, rgb: rgbAt ?? -1 };
+}
+
+// Point source: yields a DataView + offset for each point
+async function openPoints(buf, h) {
+  if (!h.compressed) {
+    const dv = new DataView(buf);
+    let i = 0;
+    return {
+      recLen: h.recLen,
+      next() { const o = h.offset + (i++) * h.recLen; return [dv, o]; },
+      close() {}
+    };
+  }
+  const L = await loadLaz();
+  const n = buf.byteLength;
+  const fp = L._malloc(n);
+  if (!fp) throw new Error('Memoria insuficiente para este archivo');
+  L.HEAPU8.set(new Uint8Array(buf), fp);
+  const laz = new L.LASZip();
+  laz.open(fp, n);
+  const len = laz.getPointLength();
+  const pp = L._malloc(len);
+  let dv = null;
+  return {
+    recLen: len,
+    next() {
+      laz.getPoint(pp);
+      if (!dv || dv.buffer !== L.HEAPU8.buffer) dv = new DataView(L.HEAPU8.buffer);
+      return [dv, pp];
+    },
+    close() { laz.delete(); L._free(pp); L._free(fp); }
+  };
+}
+
+const tick = () => new Promise(r => setTimeout(r, 0));
+
+async function convert(buf, opt, onProg) {
+  const h = parseHeader(buf);
+  const lay = layout(h.format);
+  const useRgb = opt.rgb && lay.rgb >= 0;
+  const N = h.count;
+  if (!N) throw new Error('El archivo no tiene puntos');
+
+  // Detect 8-bit vs 16-bit color from a sample
+  let shift = 0;
+  if (useRgb) {
+    const src = await openPoints(buf, h);
+    const k = Math.min(N, 20000);
+    for (let i = 0; i < k; i++) {
+      const [dv, o] = src.next();
+      if (dv.getUint16(o + lay.rgb, true) > 255 || dv.getUint16(o + lay.rgb + 2, true) > 255 || dv.getUint16(o + lay.rgb + 4, true) > 255) { shift = 8; break; }
+    }
+    src.close();
+  }
+
+  const c = opt.center
+    ? h.min.map((m, i) => Math.round((m + h.max[i]) / 2))
+    : [0, 0, 0];
+  const dbl = opt.prec === 'd';
+  const cs = dbl ? 8 : 4;
+  const stride = 3 * cs + (useRgb ? 3 : 0) + (opt.inten ? 2 : 0) + (opt.cls ? 1 : 0);
+  const t = dbl ? 'double' : 'float';
+
+  let head = 'ply\nformat binary_little_endian 1.0\ncomment generado por Conversor LAZ a PLY\n';
+  if (opt.center) head += `comment offset ${c[0]} ${c[1]} ${c[2]}\n`;
+  head += `element vertex ${N}\nproperty ${t} x\nproperty ${t} y\nproperty ${t} z\n`;
+  if (useRgb) head += 'property uchar red\nproperty uchar green\nproperty uchar blue\n';
+  if (opt.inten) head += 'property ushort intensity\n';
+  if (opt.cls) head += 'property uchar classification\n';
+  head += 'end_header\n';
+
+  const parts = [head];
+  const src = await openPoints(buf, h);
+  const [sx, sy, sz] = h.scale, [ox, oy, oz] = h.off;
+  const B = 250000;
+  try {
+    for (let s = 0; s < N; s += B) {
+      const n = Math.min(B, N - s);
+      const out = new ArrayBuffer(n * stride);
+      const w = new DataView(out);
+      let p = 0;
+      for (let i = 0; i < n; i++) {
+        const [dv, o] = src.next();
+        const x = dv.getInt32(o, true) * sx + ox - c[0];
+        const y = dv.getInt32(o + 4, true) * sy + oy - c[1];
+        const z = dv.getInt32(o + 8, true) * sz + oz - c[2];
+        if (dbl) { w.setFloat64(p, x, true); w.setFloat64(p + 8, y, true); w.setFloat64(p + 16, z, true); }
+        else { w.setFloat32(p, x, true); w.setFloat32(p + 4, y, true); w.setFloat32(p + 8, z, true); }
+        p += 3 * cs;
+        if (useRgb) {
+          const r = o + lay.rgb;
+          w.setUint8(p, Math.min(255, dv.getUint16(r, true) >> shift));
+          w.setUint8(p + 1, Math.min(255, dv.getUint16(r + 2, true) >> shift));
+          w.setUint8(p + 2, Math.min(255, dv.getUint16(r + 4, true) >> shift));
+          p += 3;
+        }
+        if (opt.inten) { w.setUint16(p, dv.getUint16(o + 12, true), true); p += 2; }
+        if (opt.cls) {
+          let v = dv.getUint8(o + lay.cls);
+          if (h.format < 6) v &= 31;
+          w.setUint8(p, v); p += 1;
+        }
+      }
+      parts.push(out);
+      onProg((s + n) / N);
+      await tick();
+    }
+  } finally { src.close(); }
+  return { blob: new Blob(parts, { type: 'application/octet-stream' }), h, useRgb, shift };
+}
+
+function fmtBytes(b) {
+  const u = ['B', 'KB', 'MB', 'GB']; let i = 0;
+  while (b >= 1024 && i < 3) { b /= 1024; i++; }
+  return b.toFixed(i ? 1 : 0) + ' ' + u[i];
+}
+
+function addFiles(list) {
+  for (const f of list) {
+    if (!/\.(laz|las)$/i.test(f.name)) continue;
+    const el = document.createElement('div');
+    el.className = 'item';
+    el.innerHTML = '<div class="name"></div><div class="act"></div><div class="meta"></div><div class="bar"><i></i></div>';
+    el.querySelector('.name').textContent = f.name;
+    el.querySelector('.meta').textContent = fmtBytes(f.size) + ' · en espera';
+    $('list').appendChild(el);
+    files.push({ f, el, done: false });
+  }
+  $('go').disabled = !files.some(x => !x.done);
+}
+
+async function run() {
+  $('go').disabled = true;
+  const opt = { prec: $('prec').value, center: $('center').checked, rgb: $('rgb').checked, inten: $('inten').checked, cls: $('cls').checked };
+  for (const it of files) {
+    if (it.done) continue;
+    const meta = it.el.querySelector('.meta'), bar = it.el.querySelector('.bar i');
+    meta.classList.remove('err');
+    try {
+      meta.textContent = 'Leyendo…';
+      const buf = await it.f.arrayBuffer();
+      if (parseHeader(buf).compressed) meta.textContent = 'Cargando descompresor…';
+      await (parseHeader(buf).compressed ? loadLaz() : null);
+      meta.textContent = 'Convirtiendo…';
+      const t0 = performance.now();
+      const r = await convert(buf, opt, p => { bar.style.width = (p * 100).toFixed(1) + '%'; meta.textContent = 'Convirtiendo… ' + Math.round(p * 100) + '%'; });
+      const url = URL.createObjectURL(r.blob);
+      const name = it.f.name.replace(/\.(laz|las)$/i, '') + '.ply';
+      const a = document.createElement('a');
+      a.className = 'btn'; a.href = url; a.download = name; a.textContent = 'Descargar PLY';
+      it.el.querySelector('.act').replaceChildren(a);
+      const secs = ((performance.now() - t0) / 1000).toFixed(1);
+      meta.textContent = `${r.h.count.toLocaleString('es')} puntos · LAS ${r.h.version}, formato ${r.h.format}${r.useRgb ? ' · con color' : ''} · ${fmtBytes(r.blob.size)} · ${secs} s`;
+      it.done = true;
+      if ($('auto').checked) a.click();
+    } catch (e) {
+      meta.textContent = 'Error: ' + (e && e.message ? e.message : e);
+      meta.classList.add('err');
+      it.done = true;
+    }
+  }
+  $('status').textContent = 'Listo.';
+}
+
+const drop = $('drop');
+drop.onclick = () => $('file').click();
+drop.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } };
+$('file').onchange = e => { addFiles(e.target.files); e.target.value = ''; };
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); };
+$('go').onclick = () => { $('status').textContent = ''; run(); };
+window.lazToPly = { convert, parseHeader };
+}
+</script>
+</body>
+</html>
