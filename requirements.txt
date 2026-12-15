@@ -1,3 +1,6 @@
 laspy[lazrs]>=2.5
 numpy>=1.24
 pye57>=0.4
+PySide6-Essentials>=6.6
+pyqtgraph>=0.13
+PyOpenGL>=3.1
